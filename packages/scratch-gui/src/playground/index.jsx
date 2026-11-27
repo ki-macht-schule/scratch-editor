@@ -15,7 +15,9 @@ import styles from './index.css';
 
 const appTarget = document.createElement('div');
 appTarget.className = styles.app;
-document.body.appendChild(appTarget);
+// kiwi: ahead of the static Kiwi footer from index.ejs, so the footer renders
+// below the GUI and comes after it in the tab order.
+document.body.prepend(appTarget);
 
 if (supportedBrowser()) {
     // require needed here to avoid importing unsupported browser-crashing code

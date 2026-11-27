@@ -11,9 +11,9 @@ body,
     min-height: 640px; /* Min height to fit sprite/backdrop button */
 }
 
-/* kiwi: reserve room for the fixed Kiwi footer so the GUI (which fills
-   height:100% of .app) ends above it, instead of the stage/sprite row being
-   hidden behind the footer bar. Keep this in sync with .kiwi-footer height. */
+/* kiwi: leave room for the Kiwi footer, which follows .app in the document
+   flow, so the GUI (which fills height:100% of .app) and the footer together
+   fill the viewport. Keep this in sync with .kiwi-footer height. */
 .app {
     height: calc(100% - 28px);
 }
@@ -22,16 +22,12 @@ body,
    The markup lives in index.ejs as a *static* <footer class="kiwi-footer">,
    but this file is imported as a CSS module (see `styles.app` in index.jsx),
    so every class name here is hashed. `:global()` opts these rules out of the
-   hashing so they actually match the literal `kiwi-footer` class in the HTML;
-   without it the footer renders completely unstyled and drops to the top of
-   the document flow. Understated Scratch-grey chrome. */
+   hashing so they actually match the literal `kiwi-footer` class in the HTML.
+   The footer stays in normal flow instead of being fixed on top: it must not
+   cover the GUI (below the min-height above, the page scrolls instead) or the
+   full-screen modals and libraries. Understated Scratch-grey chrome. */
 :global(.kiwi-footer) {
-    position: fixed;
-    left: 0;
-    right: 0;
-    bottom: 0;
     height: 28px;
-    z-index: 9999;
     display: flex;
     align-items: center;
     justify-content: center;
