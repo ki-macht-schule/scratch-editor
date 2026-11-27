@@ -60,6 +60,7 @@ export default [
         insetIconURL: kiwitmIconURL,
         description: (
             <FormattedMessage
+                // eslint-disable-next-line @stylistic/max-len
                 defaultMessage="Bringe dein im Kiwi-Trainer trainiertes Teachable-Machine-Modell nach Scratch und erkenne damit Objekte per Kamera."
                 description="Description for the 'Kiwi TM' extension"
                 id="gui.extension.kiwitm.description"

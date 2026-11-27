@@ -31,20 +31,19 @@ const READER_VERSION = 1;
 // teachable-machine/CONTRACT.md.
 const IS_LTI = typeof window !== 'undefined' &&
     new URLSearchParams(window.location.search).get('ctx') === 'lti';
-const TRAINER_URL = '/teachable-machine/launch?target=scratch&contract=1&return=close&restore=1' +
-    (IS_LTI ? '&ctx=lti' : '');
+const TRAINER_QUERY = 'target=scratch&contract=1&return=close&restore=1';
+const TRAINER_URL = `/teachable-machine/launch?${TRAINER_QUERY}${IS_LTI ? '&ctx=lti' : ''}`;
 
 // How often the webcam frame is classified while the camera is on.
 const PREDICT_INTERVAL_MS = 200;
 
 // Kiwi-green rounded tile with "TM".
-// eslint-disable-next-line @stylistic/max-len
-const blockIconURI = 'data:image/svg+xml;base64,' + btoa(
+const blockIconURI = `data:image/svg+xml;base64,${btoa(
     '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40">' +
     '<rect x="2" y="2" width="36" height="36" rx="9" fill="#3aa757"/>' +
     '<text x="20" y="26" font-family="Helvetica,Arial,sans-serif" font-size="15" font-weight="700" ' +
     'text-anchor="middle" fill="#ffffff">TM</text></svg>'
-);
+)}`;
 const menuIconURI = blockIconURI;
 
 const openHandoffDb = () => new Promise((resolve, reject) => {
@@ -178,8 +177,7 @@ class ScratchKiwiTM {
                 return;
             }
             if (handoffMeta) {
-                const need = handoffMeta.minReaderVersion == null ?
-                    handoffMeta.schemaVersion : handoffMeta.minReaderVersion;
+                const need = handoffMeta.minReaderVersion ?? handoffMeta.schemaVersion;
                 if (need > READER_VERSION) {
                     log.error(
                         `kiwi-tm: hand-off needs reader v${need} (this understands v${READER_VERSION}); ` +
@@ -195,7 +193,7 @@ class ScratchKiwiTM {
             const weightData = await zip.file('weights.bin').async('arraybuffer');
 
             const model = await tf.loadLayersModel({
-                load: async () => ({
+                load: () => Promise.resolve({
                     modelTopology: modelJson.modelTopology,
                     weightSpecs: modelJson.weightsManifest[0].weights,
                     weightData
@@ -279,7 +277,8 @@ class ScratchKiwiTM {
         const logits = tf.tidy(() => {
             let img = tf.browser.fromPixels(canvas).toFloat();
             if (this._grayscale) img = img.mean(2).expandDims(2);
-            const normalized = img.div(127).sub(1).expandDims(0);
+            const normalized = img.div(127).sub(1)
+                .expandDims(0);
             return this._model.predict(normalized);
         });
         const data = await logits.data();
