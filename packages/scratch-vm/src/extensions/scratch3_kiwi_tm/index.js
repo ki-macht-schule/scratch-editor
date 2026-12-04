@@ -37,6 +37,10 @@ const TRAINER_URL = `/teachable-machine/launch?${TRAINER_QUERY}${IS_LTI ? '&ctx=
 // How often the webcam frame is classified while the camera is on.
 const PREDICT_INTERVAL_MS = 200;
 
+// Raster dataFormat values scratch-vm assigns to bitmap costumes. SVG costumes
+// are not yet supported for classification.
+const BITMAP_COSTUME_FORMATS = ['png', 'bmp', 'jpg', 'jpeg', 'gif'];
+
 // Kiwi-green rounded tile with "TM".
 const blockIconURI = `data:image/svg+xml;base64,${btoa(
     '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40">' +
@@ -80,6 +84,14 @@ class ScratchKiwiTM {
         this._videoOn = false;
         this._loading = false;
         this._busy = false; // a classification is in flight
+
+        // Costume classification results, keyed by costume.assetId (a content
+        // hash), so identical artwork is classified once and re-checked on
+        // every hat-block poll without re-running inference.
+        this._costumeCache = new Map(); // assetId -> {probabilities, label}
+        this._costumeInFlight = new Map(); // assetId -> Promise<{probabilities, label}>
+        // Hats poll every frame, so each unsupported costume is reported once.
+        this._unsupportedCostumesReported = new Set(); // assetId
 
         this._listenForTrainerReturn();
         // Cover the "trained, then navigated to Scratch" flow where a model is
@@ -131,6 +143,22 @@ class ScratchKiwiTM {
                     arguments: {
                         CLASS: {type: ArgumentType.STRING, menu: 'classes'}
                     }
+                },
+                {
+                    opcode: 'whenCostumeMatches',
+                    blockType: BlockType.HAT,
+                    text: 'wenn Kostüm [CLASS] entspricht',
+                    arguments: {
+                        CLASS: {type: ArgumentType.STRING, menu: 'classes'}
+                    }
+                },
+                {
+                    opcode: 'costumeClass',
+                    blockType: BlockType.REPORTER,
+                    text: 'erkanntes Kostüm',
+                    // The value depends on the sprite running the block, which
+                    // a stage monitor has no sensible choice for.
+                    disableMonitor: true
                 },
                 {
                     opcode: 'isModelLoaded',
@@ -207,6 +235,10 @@ class ScratchKiwiTM {
             this._grayscale = Boolean(meta.grayscale);
             this._probabilities = new Array(this._labels.length).fill(0);
             this._top = '';
+            // Cached costume classifications were produced by the previous
+            // model's labels and are no longer valid.
+            this._costumeCache.clear();
+            this._costumeInFlight.clear();
             log.info(`kiwi-tm: model loaded with ${this._labels.length} classes: ${this._labels.join(', ')}`);
         } catch (e) {
             log.error('kiwi-tm: failed to load model from hand-off', e);
@@ -245,6 +277,83 @@ class ScratchKiwiTM {
         return this._top !== '' && this._top === args.CLASS;
     }
 
+    // Classifies the current sprite's current costume instead of the camera.
+    // Hat predicates must answer synchronously, so this reads the cache and
+    // only starts a classification on a miss; a later poll sees the result.
+    whenCostumeMatches (args, util) {
+        const costume = this._classifiableCostume(util);
+        if (!costume) return false;
+
+        const cached = this._costumeCache.get(costume.assetId);
+        if (!cached) this._classifyCostumeOnce(costume);
+        return Boolean(cached && cached.label === args.CLASS);
+    }
+
+    // Label of the current sprite's current costume, or '' when it cannot be
+    // classified. A cached label is returned directly; otherwise this returns
+    // a promise and the script waits for the result.
+    costumeClass (args, util) {
+        const costume = this._classifiableCostume(util);
+        if (!costume) return '';
+
+        const cached = this._costumeCache.get(costume.assetId);
+        if (cached) return cached.label;
+        return this._classifyCostumeOnce(costume).then(result => result.label);
+    }
+
+    // The running target's current costume if a model is loaded and the
+    // costume is a bitmap; otherwise null.
+    _classifiableCostume (util) {
+        if (!this._model) return null;
+        const costume = util.target.getCurrentCostume();
+        if (!costume) return null;
+
+        const format = (costume.dataFormat || '').toLowerCase();
+        if (BITMAP_COSTUME_FORMATS.indexOf(format) < 0) {
+            if (!this._unsupportedCostumesReported.has(costume.assetId)) {
+                this._unsupportedCostumesReported.add(costume.assetId);
+                log.warn(
+                    `kiwi-tm: costume "${costume.name}" has unsupported format "${costume.dataFormat}"; ` +
+                    'only PNG/bitmap costumes can be classified, not SVG'
+                );
+            }
+            return null;
+        }
+        return costume;
+    }
+
+    // Resolve a costume's classification, running inference at most once per
+    // assetId: cached results are reused and concurrent callers share the
+    // in-flight promise. A costume that fails to classify is cached with an
+    // empty label, so hat polls do not retry it every frame; loading a new
+    // model clears the cache and gives it another try. Never rejects.
+    _classifyCostumeOnce (costume) {
+        const id = costume.assetId;
+        const cached = this._costumeCache.get(id);
+        if (cached) return Promise.resolve(cached);
+
+        let pending = this._costumeInFlight.get(id);
+        if (!pending) {
+            const model = this._model;
+            pending = this._classifyCostume(costume)
+                .catch(e => {
+                    log.error(`kiwi-tm: failed to classify costume "${costume.name}" (assetId ${id})`, e);
+                    return {probabilities: [], label: ''};
+                })
+                .then(result => {
+                    // A model loaded meanwhile cleared the cache; keep the
+                    // stale result out of it.
+                    if (this._model === model) this._costumeCache.set(id, result);
+                    return result;
+                })
+                .finally(() => {
+                    if (this._costumeInFlight.get(id) === pending) this._costumeInFlight.delete(id);
+                });
+            this._costumeInFlight.set(id, pending);
+        }
+        return pending;
+    }
+
     isModelLoaded () {
         return Boolean(this._model);
     }
@@ -255,41 +364,69 @@ class ScratchKiwiTM {
         }
     }
 
-    // Grab a webcam frame, match the trainer's preprocessing and update the
-    // cached probabilities. Reporters/hats read the cache synchronously.
-    async _classify () {
-        const video = this.runtime.ioDevices && this.runtime.ioDevices.video;
-        if (!video) return;
-        const frame = video.getFrame({format: Video.FORMAT_CANVAS, dimensions: [480, 360]});
-        if (!frame) return;
-
+    // Centre-crop a pixel source to a square, then scale to the model's input
+    // size (same as @knicos/tm-image cropTo) and run inference. `source` is
+    // anything tf.browser.fromPixels accepts with a width/height (a canvas,
+    // video frame, or ImageBitmap).
+    _predict (source) {
         const size = this._imageSize;
-        // Centre-crop to a square, then scale to the model's input size (same as
-        // @knicos/tm-image cropTo).
-        const side = Math.min(frame.width, frame.height);
-        const sx = (frame.width - side) / 2;
-        const sy = (frame.height - side) / 2;
+        const side = Math.min(source.width, source.height);
+        const sx = (source.width - side) / 2;
+        const sy = (source.height - side) / 2;
         const canvas = document.createElement('canvas');
         canvas.width = size;
         canvas.height = size;
-        canvas.getContext('2d').drawImage(frame, sx, sy, side, side, 0, 0, size, size);
+        canvas.getContext('2d').drawImage(source, sx, sy, side, side, 0, 0, size, size);
 
-        const logits = tf.tidy(() => {
+        return tf.tidy(() => {
             let img = tf.browser.fromPixels(canvas).toFloat();
             if (this._grayscale) img = img.mean(2).expandDims(2);
             const normalized = img.div(127).sub(1)
                 .expandDims(0);
             return this._model.predict(normalized);
         });
+    }
+
+    // Run inference on a pixel source and resolve the per-class probabilities
+    // together with the highest-scoring label.
+    async _classifyPixelSource (source) {
+        const logits = this._predict(source);
         const data = await logits.data();
         logits.dispose();
 
-        this._probabilities = Array.from(data);
+        const probabilities = Array.from(data);
         let best = 0;
-        for (let i = 1; i < data.length; i++) {
-            if (data[i] > data[best]) best = i;
+        for (let i = 1; i < probabilities.length; i++) {
+            if (probabilities[i] > probabilities[best]) best = i;
         }
-        this._top = this._labels[best] || '';
+        return {probabilities, label: this._labels[best] || ''};
+    }
+
+    // Grab a webcam frame and update the cached probabilities. Reporters/hats
+    // read the cache synchronously.
+    async _classify () {
+        const video = this.runtime.ioDevices && this.runtime.ioDevices.video;
+        if (!video) return;
+        const frame = video.getFrame({format: Video.FORMAT_CANVAS, dimensions: [480, 360]});
+        if (!frame) return;
+
+        const {probabilities, label} = await this._classifyPixelSource(frame);
+        this._probabilities = probabilities;
+        this._top = label;
+    }
+
+    // Decode a bitmap costume's raw asset bytes and classify it. Only PNG/BMP/
+    // JPEG/GIF costumes are supported; SVG (vector) costumes are rejected by
+    // the caller before this runs.
+    async _classifyCostume (costume) {
+        const bitmap = await createImageBitmap(
+            new Blob([costume.asset.data], {type: costume.asset.assetType.contentType})
+        );
+        try {
+            return await this._classifyPixelSource(bitmap);
+        } finally {
+            bitmap.close();
+        }
     }
 
     _loop () {

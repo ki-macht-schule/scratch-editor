@@ -170,6 +170,18 @@ const buildConfig = baseConfig.clone()
         // served editor, so drop them in production while keeping them for the
         // local dev server.
         devtool: process.env.NODE_ENV === 'production' ? false : 'cheap-module-source-map',
+
+        // The trainer must share Scratch's origin for the IndexedDB hand-off, so the dev server forwards its
+        // path to the hosted trainer.
+        devServer: {
+            proxy: [
+                {
+                    context: ['/teachable-machine'],
+                    target: process.env.TRAINER_URL || 'https://kiwi.schule',
+                    changeOrigin: true
+                }
+            ]
+        },
         entry: {
             gui: './src/playground/index.jsx',
             guistandalone: './src/playground/standalone.jsx',
